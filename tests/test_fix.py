@@ -2192,3 +2192,175 @@ def test_fix_deps_says_pins_only_for_a_line_that_pins(line, what):
     source = Source("requirements.txt", kind="requirements", specs=[line], deps_paths={target: {}})
     cell = fix.Cell(Row(Package("x", "1"), {target: Status.SOURCE}), target, source, fix.UPGRADE, "2")
     assert fix.how(source, [cell]) == [f"In requirements.txt, change the {what} to x==2."]
+
+
+def test_fix_uv_lock_held_back_by_locked_parent(capsys, fake_pypi, gap_wheels, tmp_path, monkeypatch):
+    # A locked parent's exact pin on a transitive dependency rules out upgrading that child (#840).
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "pydantic",
+        {"2.10.6": ["pydantic-2.10.6-py3-none-any.whl", "pydantic-2.10.6.tar.gz"]},
+    )
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "pydantic-core",
+        {
+            "2.27.2": ["pydantic_core-2.27.2-cp313-cp313-manylinux_2_17_x86_64.whl", "pydantic_core-2.27.2.tar.gz"],
+            "2.28.0": [
+                "pydantic_core-2.28.0-cp313-cp313-manylinux_2_17_x86_64.whl",
+                "pydantic_core-2.28.0-cp313-cp313-win_arm64.whl",
+                "pydantic_core-2.28.0.tar.gz",
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        pypi,
+        "fetch_text",
+        lambda url, **_kwargs: (
+            "Metadata-Version: 2.1\nName: pydantic\nVersion: 2.10.6\nRequires-Dist: pydantic-core==2.27.2\n"
+            if url == "https://files.example/pydantic-2.10.6-py3-none-any.whl.metadata"
+            else (_ for _ in ()).throw(AssertionError(f"unexpected metadata fetch: {url}"))
+        ),
+    )
+    lock = (
+        'version = 1\nrequires-python = ">=3.13"\n\n'
+        '[[package]]\nname = "app"\nversion = "0.1.0"\nsource = { editable = "." }\n'
+        'dependencies = [{ name = "pydantic" }]\n\n'
+        '[package.metadata]\nrequires-dist = [{ name = "pydantic", specifier = "==2.10.6" }]\n\n'
+        '[[package]]\nname = "pydantic"\nversion = "2.10.6"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'dependencies = [{ name = "pydantic-core" }]\n'
+        'wheels = [{ url = "https://files.example/pydantic-2.10.6-py3-none-any.whl" }]\n\n'
+        '[[package]]\nname = "pydantic-core"\nversion = "2.27.2"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'sdist = { url = "https://files.example/pydantic_core-2.27.2.tar.gz" }\n'
+        'wheels = [{ url = "https://files.example/pydantic_core-2.27.2-cp313-cp313-manylinux_2_17_x86_64.whl" }]\n'
+    )
+    (tmp_path / "uv.lock").write_text(lock, encoding="utf-8")
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), "-p", "3.13", "-t", "win-arm64", "--fix")
+    assert "uv lock --upgrade-package pydantic-core" not in out
+    assert (
+        "pydantic-core 2.27.2: another package's requirement on it rules out the newer release with a wheel for "
+        "win-arm64 (its 2.28.0 has the wheel, but pydantic requires pydantic-core==2.27.2: "
+        "upgrade or relax pydantic first)"
+    ) in out
+    _, data, _ = gap_wheels_json(capsys, str(tmp_path / "uv.lock"), "-p", "3.13", "-t", "win-arm64", "--fix")
+    assert data["packages"][1]["fix"]["win-arm64"] == {
+        "kind": "none",
+        "reason": "held_back",
+        "abi3_only": False,
+        "build_packages": None,
+    }
+
+
+def test_fix_uv_lock_held_back_respects_overrides_and_http_errors(capsys, fake_pypi, gap_wheels, tmp_path, monkeypatch):
+    import http.client
+
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "pydantic",
+        {"2.10.6": ["pydantic-2.10.6-py3-none-any.whl", "pydantic-2.10.6.tar.gz"]},
+    )
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "pydantic-core",
+        {
+            "2.27.2": ["pydantic_core-2.27.2-cp313-cp313-manylinux_2_17_x86_64.whl", "pydantic_core-2.27.2.tar.gz"],
+            "2.28.0": [
+                "pydantic_core-2.28.0-cp313-cp313-manylinux_2_17_x86_64.whl",
+                "pydantic_core-2.28.0-cp313-cp313-win_arm64.whl",
+                "pydantic_core-2.28.0.tar.gz",
+            ],
+        },
+    )
+    # 1. HTTPException on metadata fetch falls back gracefully without crashing --fix.
+    monkeypatch.setattr(
+        pypi,
+        "fetch_text",
+        lambda *_a, **_kw: (_ for _ in ()).throw(http.client.RemoteDisconnected("closed")),
+    )
+    lock = (
+        'version = 1\nrequires-python = ">=3.13"\n\n'
+        '[[package]]\nname = "app"\nversion = "0.1.0"\nsource = { editable = "." }\n'
+        'dependencies = [{ name = "pydantic" }]\n\n'
+        '[[package]]\nname = "pydantic"\nversion = "2.10.6"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'dependencies = [{ name = "pydantic-core" }]\n'
+        'wheels = [{ url = "https://files.example/pydantic-2.10.6-py3-none-any.whl" }]\n\n'
+        '[[package]]\nname = "pydantic-core"\nversion = "2.27.2"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'sdist = { url = "https://files.example/pydantic_core-2.27.2.tar.gz" }\n'
+        'wheels = [{ url = "https://files.example/pydantic_core-2.27.2-cp313-cp313-manylinux_2_17_x86_64.whl" }]\n'
+    )
+    (tmp_path / "uv.lock").write_text(lock, encoding="utf-8")
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), "-p", "3.13", "-t", "win-arm64", "--fix")
+    assert "uv lock --upgrade-package pydantic-core" in out
+
+    # 2. [manifest] overrides allow upgrading the child rather than reporting held_back.
+    monkeypatch.setattr(
+        pypi,
+        "fetch_text",
+        lambda *_a, **_kw: (
+            "Metadata-Version: 2.1\nName: pydantic\nVersion: 2.10.6\nRequires-Dist: pydantic-core==2.27.2\n"
+        ),
+    )
+    lock_override = lock + '\n[manifest]\noverrides = [{ name = "pydantic-core" }]\n'
+    (tmp_path / "uv.lock").write_text(lock_override, encoding="utf-8")
+    _, out2, _ = run(capsys, str(tmp_path / "uv.lock"), "-p", "3.13", "-t", "win-arm64", "--fix")
+    assert "uv lock --upgrade-package pydantic-core" in out2
+
+
+def test_fix_uv_lock_held_back_json_fallback_two_targets_and_markers(
+    capsys, fake_pypi, gap_wheels, tmp_path, monkeypatch
+):
+    # .metadata 404 falls back to PyPI JSON requires_dist across multiple targets, and unrequested extras are ignored.
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "parentpkg",
+        {"1.0": ["parentpkg-1.0-py3-none-any.whl", "parentpkg-1.0.tar.gz"]},
+    )
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "childpkg",
+        {
+            "1.0": ["childpkg-1.0.tar.gz"],
+            "2.0": [
+                "childpkg-2.0-cp313-cp313-win_arm64.whl",
+                "childpkg-2.0-cp313-cp313-musllinux_1_2_x86_64.whl",
+                "childpkg-2.0.tar.gz",
+            ],
+        },
+    )
+    monkeypatch.setattr(pypi, "fetch_text", lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("404")))
+    orig_fetch_json = pypi.fetch_json
+
+    def fetch_json_with_reqs(url, *args, **kwargs):
+        data = orig_fetch_json(url, *args, **kwargs)
+        if url.endswith("/parentpkg/1.0/json"):
+            data["info"]["requires_dist"] = [
+                'childpkg==1.0; sys_platform == "win32"',
+                'childpkg<2; extra == "strict"',
+            ]
+        return data
+
+    monkeypatch.setattr(pypi, "fetch_json", fetch_json_with_reqs)
+    lock = (
+        'version = 1\nrequires-python = ">=3.13"\n\n'
+        '[[package]]\nname = "app"\nversion = "0.1.0"\nsource = { editable = "." }\n'
+        'dependencies = [{ name = "parentpkg" }]\n\n'
+        '[[package]]\nname = "parentpkg"\nversion = "1.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'dependencies = [{ name = "childpkg" }]\n'
+        'wheels = [{ url = "https://files.example/parentpkg-1.0-py3-none-any.whl" }]\n\n'
+        '[[package]]\nname = "childpkg"\nversion = "1.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'sdist = { url = "https://files.example/childpkg-1.0.tar.gz" }\n'
+    )
+    (tmp_path / "uv.lock").write_text(lock, encoding="utf-8")
+    _, out, _ = run(capsys, str(tmp_path / "uv.lock"), "-p", "3.13", "-t", "win-arm64,musl-x86_64", "--fix")
+    # win-arm64 matches sys_platform == "win32" -> held_back; musl-x86_64 ignores extra=="strict" -> upgrade.
+    assert (
+        "childpkg 1.0: another package's requirement on it rules out the newer release with a wheel for win-arm64"
+        in out
+    )
+    assert "childpkg 1.0 -> 2.0: musl-x86_64" in out

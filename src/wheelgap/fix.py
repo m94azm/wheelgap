@@ -15,20 +15,24 @@ are looked up. Like the rest of --fix, nothing here changes a status, the summar
 
 from __future__ import annotations
 
+import email.parser
+import http.client
 import posixpath
 import re
 import shlex
+import urllib.error
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
-from . import gapwheels
+from . import cache, gapwheels, pypi
 from .build import RUST, BuildInfo, SystemPackages, system_packages
 from .check import ABI3_ON_FREETHREADED, Row, Status, marker_value, rejection
 from .cutoff import describe, is_duration, parse_cutoff
@@ -45,8 +49,7 @@ NO_BINARY = "no_binary"  # --no-binary: pip uses no wheel for it, so neither an 
 # uv.lock only, instead of LOSES: what the newer releases drop is only another Python's wheel, and uv may lock a
 # release per Python (a fork), so `uv lock --upgrade-package NAME` may still fix it. wheelgap can't tell: try it.
 UV_MAY_FORK = "uv_may_fork"
-# --deps only (#821): a dependency of another package. --deps already took the newest release every requirement on it
-# allows, so a newer one with the wheel is outside one of them: the package it comes in through must change instead.
+# --deps (#821) and uv.lock (#840): a dependency of another package whose requirement leaves the upgrade out.
 HELD_BACK = "held_back"
 # The reasons that mean no fix is known; NOT_LOOKED_UP and UV_MAY_FORK don't, so the summary counts them apart.
 NO_FIX = (NO_NEWER, LOSES, NO_BINARY, HELD_BACK)
@@ -73,7 +76,7 @@ class Cell:
     # UPGRADE: when the release was uploaded after uv's exclude-newer for the package (#822), the cutoff and the time
     # it must be moved past (the upload of the release's last live file); uv can't pick the release before then.
     cutoff: tuple[datetime, datetime] | None = None
-    # HELD_BACK: the packages in the --deps tree whose requirement on it leaves `version` out, with that requirement
+    # HELD_BACK: the packages whose requirement on it leaves `version` out, with that requirement
     held: tuple[tuple[str, str], ...] = ()
     # NONE with a NO_FIX reason, --build-info: what to install to build it from source on the target's distro
     build: SystemPackages | None = None
@@ -109,10 +112,14 @@ def plan(
     suggestions: dict[int, Suggestion],
     fills: list[gapwheels.Fill],
     not_looked_up: dict[int, str],
+    *,
+    read_cache: bool = True,
+    write_cache: bool = True,
 ) -> list[Cell]:
     """One Cell per gap cell, in row and target order. `suggestions` and `not_looked_up` (why a package's releases
     weren't looked up) are by id() of the package; `fills` are gapwheels.fillable's."""
     filled = {(id(f.row), f.target): f for f in fills}
+    uv_meta_cache: dict[str, list[Requirement] | None] = {}
     cells = []
     for r in gaps:
         source = source_of[id(r.package)]
@@ -120,8 +127,12 @@ def plan(
         for t in gap_targets(r, targets):
             fill = filled.get((id(r), t))
             newer = None if found is None else found.found.get(t) or found.beyond.get(t, (None,))[0]
-            if newer is not None and (blockers := held_by(r, t, source, newer)):
-                # --deps: another package in the tree requires a range that leaves the upgrade out (#821).
+            if newer is not None and (
+                blockers := held_by(
+                    r, t, source, newer, _uv_cache=uv_meta_cache, read_cache=read_cache, write_cache=write_cache
+                )
+            ):
+                # Another package in the tree requires a range that leaves the upgrade out (#821, #840).
                 if fill is not None:
                     cells.append(Cell(r, t, source, GAP_WHEEL, fill=fill))
                 else:
@@ -184,11 +195,166 @@ def with_build(cells: list[Cell], build_info: dict[int, BuildInfo]) -> list[Cell
     return out
 
 
-def held_by(row: Row, target: Target, source: Source, version: str) -> tuple[tuple[str, str], ...]:
-    """--deps: the other packages in the resolved tree whose requirement on the row's package leaves `version` out,
-    with that requirement (#821). Empty without --deps, and when none does: then what holds it back is a -c constraint,
-    the cutoff or the user's own range, which the upgrade line names."""
+_METADATA_MAX_BYTES = 1024 * 1024
+
+
+def _uv_parent_requires(
+    parent: dict,
+    target: Target,
+    cache_map: dict[str, list[Requirement] | None],
+    *,
+    read_cache: bool = True,
+    write_cache: bool = True,
+) -> list[Requirement] | None:
+    """Requires-Dist of a locked uv.lock parent package, from its wheel METADATA or PyPI JSON (#840)."""
+    name, version = parent.get("name"), parent.get("version")
+    if not isinstance(name, str) or not isinstance(version, str):
+        return None
+    src = parent.get("source")
+    registry = src.get("registry") if isinstance(src, dict) else None
+    if not isinstance(registry, str) or not pypi.may_look_up(registry):
+        return None
+    wheels = [
+        w
+        for w in parent.get("wheels", [])
+        if isinstance(w, dict) and isinstance(w.get("url"), str) and w["url"].startswith("https://")
+    ]
+    chosen = next(
+        (w for w in wheels if rejection(w["url"].split("?", 1)[0].split("#", 1)[0].rsplit("/", 1)[-1], target) is None),
+        next((w for w in wheels if w["url"].split("?", 1)[0].endswith("-none-any.whl")), wheels[0] if wheels else None),
+    )
+    meta_url = (chosen["url"].split("?", 1)[0].split("#", 1)[0] + ".metadata") if chosen is not None else None
+    cache_key = f"{canonicalize_name(name)}:{version}:{meta_url or 'json'}"
+    if cache_key in cache_map:
+        return cache_map[cache_key]
+    if meta_url is not None:
+        try:
+            raw = cache.load_metadata(pypi.index_url(), meta_url) if read_cache else None
+            if raw is None:
+                text = pypi.fetch_text(meta_url, max_bytes=_METADATA_MAX_BYTES)
+                parsed = email.parser.Parser().parsestr(text)
+                if not parsed.get("Metadata-Version"):
+                    raise ValueError("missing Metadata-Version")
+                raw = parsed.get_all("Requires-Dist") or []
+                if write_cache:
+                    cache.save_metadata(pypi.index_url(), meta_url, raw)
+            reqs = [Requirement(r) for r in raw]
+            cache_map[cache_key] = reqs
+            return reqs
+        except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException, InvalidRequirement):
+            pass
+    try:
+        data = pypi.fetch_json(
+            f"{pypi.index_url()}/{quote(canonicalize_name(name))}/{quote(version)}/json",
+            timeout=10.0,
+            attempts=1,
+            max_bytes=_METADATA_MAX_BYTES,
+        )
+        info = data.get("info") if isinstance(data, dict) else None
+        listed = info.get("requires_dist") if isinstance(info, dict) else None
+        if not isinstance(listed, list) or not all(isinstance(r, str) for r in listed):
+            cache_map[cache_key] = None
+            return None
+        reqs = [Requirement(r) for r in listed]
+        cache_map[cache_key] = reqs
+        return reqs
+    except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException, InvalidRequirement):
+        cache_map[cache_key] = None
+        return None
+
+
+def _uv_held_by(
+    row: Row,
+    target: Target,
+    source: Source,
+    version: str,
+    cache_map: dict[str, list[Requirement] | None],
+    *,
+    read_cache: bool = True,
+    write_cache: bool = True,
+) -> tuple[tuple[str, str], ...]:
+    """uv.lock: locked parent packages whose requirement on the row's package leaves `version` out (#840)."""
+    manifest = source.uv_manifest if isinstance(source.uv_manifest, dict) else {}
+    if any(isinstance(o, dict) and _key(o) == row.package.key for o in manifest.get("overrides", [])):
+        return ()
+    try:
+        target_ver = Version(version)
+    except InvalidVersion:
+        return ()
+    out: list[tuple[str, str]] = []
+    for p in source.uv_packages or []:
+        src = p.get("source")
+        if isinstance(src, dict) and ("editable" in src or "virtual" in src):
+            continue
+        parent_name = p.get("name")
+        if not isinstance(parent_name, str):
+            continue
+        deps = p.get("dependencies", [])
+        if not isinstance(deps, list):
+            continue
+        matched_specs: list[str] = []
+        linked = False
+        for d in deps:
+            if not isinstance(d, dict) or _key(d) != row.package.key:
+                continue
+            d_ver = d.get("version")
+            if isinstance(d_ver, str) and row.package.version is not None and d_ver != row.package.version:
+                continue
+            marker = d.get("marker")
+            if isinstance(marker, str):
+                extras = frozenset(_EXTRA_RE.findall(marker)) or None
+                if marker_value(marker, target, extras=extras) is not True:
+                    continue
+            elif marker is not None:
+                continue
+            linked = True
+            if isinstance(d.get("specifier"), str) and d["specifier"]:
+                matched_specs.append(d["specifier"])
+        if not linked:
+            continue
+        for spec in matched_specs:
+            try:
+                if not SpecifierSet(spec).contains(target_ver, prereleases=True):
+                    out.append((parent_name, f"{row.package.name}{spec}"))
+            except InvalidSpecifier:
+                continue
+        if not matched_specs:
+            reqs = _uv_parent_requires(p, target, cache_map, read_cache=read_cache, write_cache=write_cache)
+            for req in reqs or []:
+                if canonicalize_name(req.name) != row.package.key or not req.specifier:
+                    continue
+                if req.marker is not None:
+                    if marker_value(str(req.marker), target, extras=frozenset()) is not True:
+                        continue
+                if not req.specifier.contains(target_ver, prereleases=True):
+                    out.append((parent_name, f"{row.package.name}{req.specifier}"))
+    return tuple(dict.fromkeys(out))
+
+
+def held_by(
+    row: Row,
+    target: Target,
+    source: Source,
+    version: str,
+    *,
+    _uv_cache: dict[str, list[Requirement] | None] | None = None,
+    read_cache: bool = True,
+    write_cache: bool = True,
+) -> tuple[tuple[str, str], ...]:
+    """--deps or uv.lock: the other packages in the resolved tree whose requirement on the row's package leaves
+    `version` out, with that requirement (#821, #840). Empty when none does: then what holds it back is a -c
+    constraint, the cutoff or the user's own range, which the upgrade line names."""
     if source.deps_imposed is None:
+        if source.kind == "uv" and source.uv_packages:
+            return _uv_held_by(
+                row,
+                target,
+                source,
+                version,
+                _uv_cache if _uv_cache is not None else {},
+                read_cache=read_cache,
+                write_cache=write_cache,
+            )
         return ()
     index = next((i for i, p in enumerate(source.packages) if p is row.package), None)
     out = []

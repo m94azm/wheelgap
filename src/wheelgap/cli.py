@@ -3359,7 +3359,16 @@ def _main(argv: list[str], project: Path | None = None) -> int:
         if upgrades is None:
             upgrades, unlooked = release_lookups(gaps, targets, sources, index_url, quiet, flag="--fix")
         source_of = {id(p): s for s in sources for original in s.packages for p in original.variants}
-        fix_cells = fix.plan(gaps, targets, source_of, upgrades, fills or [], unlooked)
+        fix_cells = fix.plan(
+            gaps,
+            targets,
+            source_of,
+            upgrades,
+            fills or [],
+            unlooked,
+            read_cache=not (args.no_cache or args.online),
+            write_cache=not args.no_cache,
+        )
         if look_up_build and build_info is None:  # --fix alone: only the sdists of gaps with no fix (#814)
             build_info = build_lookups(fix.buildable_rows(fix_cells))
         if build_info:
